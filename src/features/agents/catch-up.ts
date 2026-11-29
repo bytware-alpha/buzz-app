@@ -55,7 +55,8 @@ export const HEARD_MOST = 2 * CATCH_UP_PAGES * CATCH_UP_PAGE;
 export const POLL_OVERLAP = LIVE_RESUME_LAG;
 export type Checkpoints = Readonly<Record<string, Checkpoint>>;
 /** One watch's history in one channel, or in every channel it may read; or,
- * with `mentions`, the messages that name that agent anywhere. */
+ * with `mentions`, the messages that name that agent anywhere. `direct` is a
+ * 1:1 DM's own mention stream: kind 9 there is a turn without a `p` tag. */
 export type Stream = Readonly<{
   key: string;
   slug: string;
@@ -63,6 +64,8 @@ export type Stream = Readonly<{
   mentions?: string;
   /** Mentions in DMs only the agent can read, which it reads as itself. */
   private?: true;
+  /** A 1:1 DM the owner can read: catch-up without a `#p` filter. */
+  direct?: true;
   /** The watch's kinds; a watch of every kind reads those live hears, as a
    * relay read must name its kinds. */
   kinds: readonly number[];
@@ -81,6 +84,8 @@ export const oldestFirst = (a: Position, b: Position) =>
 /** The slug of an agent's mention stream. Attention slugs have no `@`. */
 export const MENTIONS = "@mentions";
 export const PRIVATE_MENTIONS = "@private-mentions";
+/** Catch-up of 1:1 DMs: kind 9 there is a turn without a `p` tag. */
+export const DIRECT_MENTIONS = "@direct";
 /** Whether `event` is of the stream's kinds and of its channel, and names
  * its agent when it is a mention stream. */
 export const inStream = (
@@ -100,6 +105,19 @@ export const inStream = (
  * channel. */
 export const streamKey = (agent: AgentKey, slug: string, channel?: string) =>
   JSON.stringify([agent, slug, channel ?? null]);
+/** Catch-up stream for one 1:1 DM: kind 9 there wakes without a `p` tag. */
+export const directMentionStream = (
+  agent: AgentKey,
+  channel: string,
+): Stream => ({
+  key: streamKey(agent, DIRECT_MENTIONS, channel),
+  slug: DIRECT_MENTIONS,
+  channel,
+  kinds: [9],
+  since: 0,
+  enabled: true,
+  direct: true,
+});
 /** Whether `event` of a stream is past its checkpoint: not delivered or
  * skipped yet. */
 export const undelivered = (checkpoint: Checkpoint, event: Position) =>

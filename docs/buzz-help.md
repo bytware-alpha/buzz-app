@@ -201,7 +201,10 @@ if that desktop app is up and running.
   sections, use **Save** or **Cancel**. **Options** lets you disable or enable
   a section, or put the default text back in the editor for you to save.
 - **Sessions.** By default an agent starts a fresh conversation for each
-  thread. Its settings can make it one per channel or one per community.
+  thread. Its settings can make it one per channel or one per community. A
+  mention in another channel or thread starts or resumes that conversation's
+  session; it is not dropped because the agent is busy elsewhere. A 1:1 DM
+  wakes it like a mention, even under channel scope.
 - **Auto models.** Some builds add choices such as **Auto Balanced** to the
   Model menu of Claude Code, Codex and Goose agents. Before each new turn, the build
   picks a model and thinking level for that message, and the turn's activity
@@ -325,7 +328,9 @@ mentions still work.
    of the conversation.
 3. **Is it running?** A local agent needs its owner's desktop app open. A grey
    avatar means it isn't. A message saying it couldn't finish gives the
-   reason, and its **Activity** tab shows what happened.
+   reason, and its **Activity** tab shows what happened. A mention in another
+   channel, thread or 1:1 DM starts its own session; it is not ignored because
+   the agent is busy in another conversation.
 4. **Is the harness set up?** Check its sign-in or API key in **Harness
    defaults**.
 5. **For a workflow or a watch**, the workflow's **Runs** tab or the agent's

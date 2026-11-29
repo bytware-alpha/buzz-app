@@ -112,6 +112,7 @@ import { type Pulses, pulseTyping } from "./typing";
 import {
   admitted,
   CATCH_UP_PAGES,
+  directMentionStream,
   finished,
   heardOf,
   inStream,
@@ -152,6 +153,9 @@ export const TIMEOUT_LIMIT_MS = 30 * 60_000;
 /** Janet's lanes for attention work: an Interest's turns run one at a time,
  * in order, and at most this many Interests run at once, beside mentions. */
 const INTEREST_LANES = 8;
+/** Mention turns one agent runs at once, each conversation its own session.
+ * Further mentions wait FIFO in the queue rather than drop. */
+const MENTION_LANES = 8;
 /** Attention jobs one Interest can have waiting, of the QUEUE_LIMIT, as in
  * Janet, so one busy Interest cannot fill the queue. */
 const INTEREST_LIMIT = 8;
@@ -361,6 +365,25 @@ function conversationWake(
 }
 const channelOf = (event: RelayEvent) =>
   event.tags.find(([key]) => key === "h")?.[1];
+/** The mention lane for this job's conversation: one session per channel,
+ * thread or DM. Thread-scoped agents split threads; a DM or channel-scoped
+ * agent shares one lane for that channel. */
+const mentionLane = (job: Job, apart: (channel: string) => boolean): string => {
+  const trigger = job.trigger;
+  if (trigger.type === "plugin" || trigger.type === "attention") {
+    const { channel, root } = trigger;
+    return root && apart(channel)
+      ? `mention/${channel}/${root}`
+      : `mention/${channel}`;
+  }
+  if (trigger.type !== "mention") return "mention";
+  const channel = job.channelId ?? channelOf(trigger.event);
+  if (!channel) return "mention";
+  const root = threadReference(trigger.event)?.rootId;
+  return root && apart(channel)
+    ? `mention/${channel}/${root}`
+    : `mention/${channel}`;
+};
 /** The key of the catch-up stream that `trigger`'s event is in. */
 const streamOf = (
   key: AgentKey,
@@ -478,7 +501,7 @@ type Runner = {
    * Each holds the queue, rate and Interest room it will take when it
    * passes, so work admitted later cannot drop it. */
   readonly classifyingIn: Map<string, number>;
-  /** Lanes running a job now: "mention", or an attention job's Interest. */
+  /** Lanes running a job now: `mention/<conversation>`, or an Interest. */
   readonly busy: Set<string>;
   /** The last classified event's release: results queue in arrival order. */
   classified: Promise<void>;
@@ -552,10 +575,20 @@ const seconds = () => Math.floor(Date.now() / 1000);
 /** The key of an agent's mention or watch catch-up pass. */
 /** Catch-up lanes, each its own pass: neither mentions nor private mentions
  * wait behind the other's backlog, nor behind watch work. */
-const PASSES = ["mentions", "private", "watches"] as const;
+const PASSES = ["mentions", "private", "direct", "watches"] as const;
 type PassLane = (typeof PASSES)[number];
 const passOf = (stream: Stream): PassLane =>
-  stream.private ? "private" : stream.mentions ? "mentions" : "watches";
+  stream.private
+    ? "private"
+    : stream.direct
+      ? "direct"
+      : stream.mentions
+        ? "mentions"
+        : "watches";
+const isMentionLane = (lane: string) =>
+  lane === "mention" || lane.startsWith("mention/");
+const mentionBusy = (runner: Runner) =>
+  [...runner.busy].filter(isMentionLane).length;
 const passKey = (agent: AgentKey, lane: PassLane) => `${agent}:${lane}`;
 const message = (error: unknown) =>
   String(error instanceof Error ? error.message : error);
@@ -629,6 +662,8 @@ export type RunnerHost = {
   ownerHidden?(agent: Agent, event: RelayEvent): boolean;
   /** Whether the event's channel is a DM between the agent and one other. */
   dm(agent: Agent, event: RelayEvent): boolean;
+  /** 1:1 DMs the agent is in, which catch-up reads without a `p` tag. */
+  directChannels?(agent: Agent): readonly string[];
   /** Whether the event came as it would have with no watch keeping channels
    * live or looking them up; one heard `live`, or read by catch-up. */
   unattended(agent: Agent, event: RelayEvent, live: boolean): boolean;
@@ -1788,6 +1823,13 @@ export class AgentRunners {
               ...this.before(runner, agent, event),
             ])
           : entry.done;
+        // Live mentions we could not queue stay unseen. Catch-up may queue
+        // one first; do not deliver that same mention again from the backlog.
+        // Replay and held watches are already seen, and still need this path.
+        if (runner.mentioned.has(event.id)) {
+          runner.backlog.shift();
+          continue;
+        }
         const heard = this.heard(runner, agent, event, addressable, done);
         if (
           (heard.held && runner.held.size >= HELD_LIMIT) ||
@@ -1795,16 +1837,19 @@ export class AgentRunners {
         )
           return;
         runner.backlog.shift();
-        this.deliver(
-          runner,
-          agent,
-          event,
-          channelId,
-          addressable,
-          heard,
-          done,
-          replay,
-        );
+        if (
+          this.deliver(
+            runner,
+            agent,
+            event,
+            channelId,
+            addressable,
+            heard,
+            done,
+            replay,
+          )
+        )
+          this.markSeen(runner, event.id, channelOf(event));
       }
     });
   }
@@ -1817,15 +1862,43 @@ export class AgentRunners {
   ) {
     const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
     if (this.hasSeen(runner, event.id, channel)) return;
-    this.markSeen(runner, event.id, channel);
-    if (this.isOwn(agent, event)) return;
-    this.deliver(
-      runner,
-      agent,
+    if (this.isOwn(agent, event)) {
+      this.markSeen(runner, event.id, channel);
+      return;
+    }
+    if (
+      this.deliver(
+        runner,
+        agent,
+        event,
+        channelId,
+        this.host.unattended(agent, event, true),
+      )
+    ) {
+      this.markSeen(runner, event.id, channel);
+      return;
+    }
+    // Mention queue is full: keep it unseen so catch-up can still deliver it,
+    // and retry from the backlog once there is room.
+    if (
+      runner.backlog.length >= BACKLOG_LIMIT ||
+      runner.backlog.some((pending) => pending.event.id === event.id)
+    )
+      return;
+    runner.backlog.push({
       event,
-      channelId,
-      this.host.unattended(agent, event, true),
-    );
+      ...(channelId ? { channelId } : {}),
+      addressable: this.host.unattended(agent, event, true),
+    });
+  }
+  /** Mentions, private mentions, watches, and each 1:1 DM's own stream. */
+  private streams(agent: Pick<Agent, "key" | "attention">): Stream[] {
+    const streams = [...streamsOf(agent)];
+    const member = this.host.agent(agent.key);
+    if (!member) return streams;
+    for (const id of this.host.directChannels?.(member) ?? [])
+      streams.push(directMentionStream(agent.key, id));
+    return streams;
   }
   /** Saves `event` as heard by each of the agent's streams it is in and has
    * not passed yet, so catch-up after a restart does not give it again. */
@@ -1835,7 +1908,7 @@ export class AgentRunners {
     done?: ReadonlySet<string>,
   ) {
     let changed = false;
-    for (const stream of streamsOf(agent))
+    for (const stream of this.streams(agent))
       if ((!done || done.has(stream.slug)) && inStream(stream, event))
         changed = this.heardIn(stream.key, event) || changed;
     if (!changed) return;
@@ -1947,7 +2020,7 @@ export class AgentRunners {
       const reading: Stream[] = [];
       // Only an agent with reads of its own here has private mentions.
       const streams = agent
-        ? streamsOf(agent).filter(
+        ? this.streams(agent).filter(
             (stream) =>
               !stream.private ||
               this.host.privateMentionsDue?.(agent) !== undefined,
@@ -1971,8 +2044,9 @@ export class AgentRunners {
       for (const stream of held ? [] : streams) {
         const checkpoint = this.checkpoints[stream.key];
         // Mentions are answered with Attention off or not shown.
-        const hidden = !shown && !stream.mentions;
-        if (!(stream.mentions ? runner.type?.run : on) || !stream.enabled) {
+        const addressed = !!(stream.mentions || stream.direct);
+        const hidden = !shown && !addressed;
+        if (!(addressed ? runner.type?.run : on) || !stream.enabled) {
           // Saved too, so one turned on after a restart starts from about
           // when this copy last saw it off, or from when Attention is shown.
           this.quiet.add(stream.key);
@@ -2370,7 +2444,8 @@ export class AgentRunners {
                   );
                   return undefined;
                 }
-                if (signal.aborted || stream.mentions) throw error;
+                if (signal.aborted || stream.mentions || stream.direct)
+                  throw error;
                 const object = pass.attention?.[slug];
                 if (!object) throw error;
                 const prior = runner.readRetries.get(stream.key);
@@ -2457,7 +2532,8 @@ export class AgentRunners {
       pass.failedAt = Date.now();
       // Live events go on rather than wait for the next try. Mentions never
       // wait, so their pass leaves the watches' catch-up alone.
-      if (!streams[0]?.mentions) this.setCatching(runner, new Set());
+      if (!streams[0]?.mentions && !streams[0]?.direct)
+        this.setCatching(runner, new Set());
       console.warn(`Agent ${name()} could not catch up`, error);
     }
   }
@@ -2584,13 +2660,13 @@ export class AgentRunners {
       taken++;
     }
     if (!taken) return 0;
+    if (!this.give(runner, agent, mentions, watches, slug, skipped)) return 0;
     for (const event of events.slice(0, taken)) {
       if (runner.fanning?.id === event.id) delete runner.fanning;
       const channel = channelOf(event);
       if (this.hasSeen(runner, event.id, channel)) continue;
       this.markSeen(runner, event.id, channel);
     }
-    this.give(runner, agent, mentions, watches, slug, skipped);
     return taken;
   }
   /** Gives a missed event that makes more jobs than the agent has room for
@@ -2649,7 +2725,9 @@ export class AgentRunners {
     };
     this.give(runner, agent, mentions, watches, slug, skipped);
   }
-  /** Queues catch-up's mentions, and one job per watch with its events. */
+  /** Queues catch-up's mentions, and one job per watch with its events.
+   * Returns false when a mention could not be queued, so its checkpoint
+   * stays behind it. */
   private give(
     runner: Runner,
     agent: Agent,
@@ -2659,10 +2737,13 @@ export class AgentRunners {
     skipped: boolean,
   ) {
     for (const { trigger, channel } of mentions)
-      this.enqueue(runner, {
-        trigger,
-        ...(channel ? { channelId: channel } : {}),
-      });
+      if (
+        !this.enqueue(runner, {
+          trigger,
+          ...(channel ? { channelId: channel } : {}),
+        })
+      )
+        return false;
     for (const [key, list] of watches) {
       const [{ watch, interest }] = list as [WatchTrigger];
       this.submit(runner, agent, {
@@ -2680,6 +2761,7 @@ export class AgentRunners {
         },
       });
     }
+    return true;
   }
   /** Whether a catch-up event read for one watch is also one `trigger`'s
    * watch missed: it is past that watch's stream's checkpoint, so a watch
@@ -2714,9 +2796,10 @@ export class AgentRunners {
     const keys = new Set([
       ...this.host.records().flatMap((record) =>
         // A record's `pubkey` is its membership's key.
-        streamsOf({ key: record.pubkey, attention: record.attention }).map(
-          (stream) => stream.key,
-        ),
+        this.streams({
+          key: record.pubkey,
+          attention: record.attention,
+        }).map((stream) => stream.key),
       ),
       // Mentions need no record: a membership added to a community has none
       // until something is saved for it there.
@@ -2782,7 +2865,7 @@ export class AgentRunners {
         );
       }
     }
-    this.heardLive(agent, event, heard.held ? completed : undefined);
+    let queued = true;
     for (const trigger of triggers) {
       const job = {
         trigger,
@@ -2798,17 +2881,26 @@ export class AgentRunners {
       };
       if (trigger.type === "watch" && runner.catching.has(trigger.slug))
         this.wait(runner, agent, trigger.slug, job);
-      else this.submit(runner, agent, job);
+      else if (!this.submit(runner, agent, job) && trigger.type === "mention")
+        queued = false;
     }
+    // Mentions stay unheard until they queue, so catch-up still finds one
+    // the queue had no room for, including after a restart. Watches that
+    // do not fit are dropped, as they were.
+    if (queued)
+      this.heardLive(agent, event, heard.held ? completed : undefined);
+    return queued;
   }
   private submit(runner: Runner, agent: Agent, job: Job) {
     const { trigger } = job;
     if (
       (trigger.type === "watch" || trigger.type === "catch-up") &&
       trigger.watch.classifier
-    )
+    ) {
       this.classified(runner, agent, { ...job, trigger });
-    else this.enqueue(runner, job);
+      return true;
+    }
+    return this.enqueue(runner, job);
   }
   /** Keeps a live event of a watch catching up until it has, as Janet stages
    * them. Past Janet's bounds the watch stops waiting: what it kept goes on
@@ -3017,9 +3109,8 @@ export class AgentRunners {
     // A one-to-one DM is always addressed to the other member, whoever else it
     // names, so no mention is needed. Only new messages: an edit is not a new
     // turn, and a reaction is not conversation. A group DM still needs the
-    // mention.
+    // mention. Channel session scope does not exclude DMs.
     if (
-      addressable &&
       event.kind === 9 &&
       event.pubkey !== agent.pubkey &&
       this.host.dm(agent, event)
@@ -3247,8 +3338,6 @@ export class AgentRunners {
     const watched =
       job.trigger.type === "watch" ? job.trigger.event.id : undefined;
     if (watched && runner.delivered.has(watched)) return true;
-    if (job.trigger.type === "mention")
-      runner.mentioned.set(job.trigger.event.id, job.trigger.event.created_at);
     const now = Date.now();
     const lane = laneOf(job.trigger);
     const rate = runner.rates[lane];
@@ -3266,19 +3355,23 @@ export class AgentRunners {
         0,
       )
     ) {
-      if (runner.activityClaimed) {
-        this.showWork(runner, job);
-        job.work?.finish({
-          ok: false,
-          error:
-            "Agent is busy and could not queue this request. Try again when it finishes.",
-        });
+      if (lane !== "mention") {
+        if (runner.activityClaimed) {
+          this.showWork(runner, job);
+          job.work?.finish({
+            ok: false,
+            error:
+              "Agent is busy and could not queue this request. Try again when it finishes.",
+          });
+        }
+        console.warn(
+          `Agent ${this.host.agent(runner.key)?.name} dropped an event`,
+        );
       }
-      console.warn(
-        `Agent ${this.host.agent(runner.key)?.name} dropped an event`,
-      );
       return false;
     }
+    if (job.trigger.type === "mention")
+      runner.mentioned.set(job.trigger.event.id, job.trigger.event.created_at);
     rate.admitted++;
     if (runner.activityClaimed) this.showWork(runner, job);
     queue.push(job);
@@ -3396,16 +3489,17 @@ export class AgentRunners {
     }
   }
 
-  // Mentions run one at a time, in arrival order. Beside them, attention work
-  // runs in Janet's lanes: each Interest's jobs one at a time, in arrival
-  // order and then a due timer, and at most INTEREST_LANES Interests at once;
-  // a freed lane goes to the oldest waiting job. Each job runs the agent as it
-  // is when the job starts. While its community's session is not live the
-  // queue pauses and update() resumes it; a type that cannot run drops what is
-  // queued. A mention run that ignores its deadline stops holding its lane
-  // when the deadline passes; an Interest's lane is held until its work
-  // settles, so its turns never overlap, up to TIMEOUT_LIMIT_MS. Runs are not
-  // otherwise fenced.
+  // Mentions run one conversation at a time, in arrival order, and up to
+  // MENTION_LANES conversations at once; a further mention waits in the queue.
+  // Beside them, attention work runs in Janet's lanes: each Interest's jobs
+  // one at a time, in arrival order and then a due timer, and at most
+  // INTEREST_LANES Interests at once; a freed lane goes to the oldest waiting
+  // job. Each job runs the agent as it is when the job starts. While its
+  // community's session is not live the queue pauses and update() resumes it;
+  // a type that cannot run drops what is queued. A mention run that ignores
+  // its deadline stops holding its lane when the deadline passes; an Interest's
+  // lane is held until its work settles, so its turns never overlap, up to
+  // TIMEOUT_LIMIT_MS. Runs are not otherwise fenced.
   private async drain(runner: Runner) {
     if (runner.running || runner.transitioning) return;
     runner.running = true;
@@ -3466,12 +3560,21 @@ export class AgentRunners {
     agent: Agent,
   ): { lane: string; job: Job | undefined } | undefined {
     const { mention, watch } = runner.queues;
-    if (mention.length && !runner.busy.has("mention"))
-      return {
-        lane: "mention",
-        job: this.current(runner, agent, mention.shift() as Job),
-      };
-    const attention = runner.busy.size - (runner.busy.has("mention") ? 1 : 0);
+    const apart = (channel: string) =>
+      this.host.threadsApart?.(agent, channel) === true;
+    if (mention.length && mentionBusy(runner) < MENTION_LANES) {
+      const index = mention.findIndex(
+        (job) => !runner.busy.has(mentionLane(job, apart)),
+      );
+      if (index >= 0) {
+        const [queued] = mention.splice(index, 1) as [Job];
+        return {
+          lane: mentionLane(queued, apart),
+          job: this.current(runner, agent, queued),
+        };
+      }
+    }
+    const attention = runner.busy.size - mentionBusy(runner);
     if (attention >= INTEREST_LANES) return undefined;
     const lane = (job: Job) => `interest/${interestOf(job.trigger)}`;
     const index = watch.findIndex((job) => !runner.busy.has(lane(job)));
@@ -4052,23 +4155,22 @@ export class AgentRunners {
     });
     // An Interest's next turn waits for all of this one's work, however it
     // handed it off, as Janet's lanes do.
-    const held =
-      lane === "mention"
-        ? returned
-        : returned.then(() =>
-            Promise.race([
-              working.settled,
-              new Promise<void>((resolve) => {
-                const timer = setTimeout(() => {
-                  console.warn(
-                    `Agent ${agent.name} ${lane} is still working; its lane goes on`,
-                  );
-                  resolve();
-                }, TIMEOUT_LIMIT_MS);
-                void working.settled.then(() => clearTimeout(timer));
-              }),
-            ]),
-          );
+    const held = isMentionLane(lane)
+      ? returned
+      : returned.then(() =>
+          Promise.race([
+            working.settled,
+            new Promise<void>((resolve) => {
+              const timer = setTimeout(() => {
+                console.warn(
+                  `Agent ${agent.name} ${lane} is still working; its lane goes on`,
+                );
+                resolve();
+              }, TIMEOUT_LIMIT_MS);
+              void working.settled.then(() => clearTimeout(timer));
+            }),
+          ]),
+        );
     void held.then(() => {
       runner.busy.delete(lane);
       this.noteWorking();

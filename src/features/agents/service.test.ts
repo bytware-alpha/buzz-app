@@ -108,6 +108,7 @@ import { TypeSafeKey } from "../../bundled/typesafe/key";
 import { typesafeProvider } from "../../bundled/typesafe";
 import {
   CATCH_UP_PREFIX,
+  DIRECT_MENTIONS,
   MENTIONS,
   PRIVATE_MENTIONS,
   readCheckpoints,
@@ -8078,14 +8079,23 @@ it("wakes on an unmentioned message only in a one-to-one DM it is in", async () 
   emit({ events: [inDm("stranger", { pubkey: other })] });
   emit({ events: [inDm("sibling", { pubkey: sibling, tags: [auth] })] });
   await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(6));
-  expect(run.mock.calls.map(([{ trigger }]) => trigger)).toMatchObject([
-    { type: "mention", event: { id: "hello".padEnd(64, "0") } },
-    { type: "mention", event: { id: "more".padEnd(64, "0") } },
-    { type: "mention", event: { id: "about".padEnd(64, "0") } },
-    { type: "mention", event: { id: "asked".padEnd(64, "0") } },
-    { type: "mention", event: { id: "stranger".padEnd(64, "0") } },
-    { type: "mention", event: { id: "sibling".padEnd(64, "0") } },
-  ]);
+  const ids = run.mock.calls.map(([{ trigger }]) =>
+    trigger.type === "mention" ? trigger.event.id : "",
+  );
+  expect(new Set(ids)).toEqual(
+    new Set(
+      ["hello", "more", "about", "asked", "stranger", "sibling"].map((id) =>
+        id.padEnd(64, "0"),
+      ),
+    ),
+  );
+  // One conversation at a time: the 1:1 DM stays in arrival order. A group
+  // DM is another session, so it may run beside that queue.
+  expect(ids.filter((id) => id !== "asked".padEnd(64, "0"))).toEqual(
+    ["hello", "more", "about", "stranger", "sibling"].map((id) =>
+      id.padEnd(64, "0"),
+    ),
+  );
 });
 
 it("hears another of the owner's agents like anyone else", async () => {
@@ -11303,7 +11313,10 @@ const catchUpReads = (session: RelaySession) =>
   vi
     .mocked(session.readRemote)
     .mock.calls.map(([filters]) => filters[0] as ReadFilter)
-    .filter((filter) => filter.kinds?.includes(9) && !filter["#p"]);
+    .filter(
+      (filter) =>
+        filter.kinds?.includes(9) && !filter["#p"] && filter["#h"]?.[0] !== dm,
+    );
 const mentionReads = (session: RelaySession) =>
   vi
     .mocked(session.readRemote)
@@ -11315,7 +11328,7 @@ const watchCheckpoints = (storage: Parameters<typeof readCheckpoints>[0]) =>
   Object.entries(readCheckpoints(storage))
     .filter(
       ([key]) =>
-        ![MENTIONS, PRIVATE_MENTIONS].includes(
+        ![MENTIONS, PRIVATE_MENTIONS, DIRECT_MENTIONS].includes(
           (JSON.parse(key) as unknown[])[1] as string,
         ),
     )
@@ -12436,7 +12449,12 @@ it("takes the next page's cursor from the relay's events, not a local one older 
     let first = true;
     read.mockImplementation(async (filters, options) => {
       const events = await original(filters, options);
-      if (!filters[0]?.kinds?.includes(9) || filters[0]["#p"] || !first)
+      if (
+        !filters[0]?.kinds?.includes(9) ||
+        filters[0]["#p"] ||
+        filters[0]["#h"]?.[0] !== channel ||
+        !first
+      )
         return events;
       first = false;
       // The owner's message not yet sent, from before the relay's oldest.
@@ -12476,7 +12494,12 @@ it("holds a watch's live events while it catches up, then hears them oldest firs
     >;
     let first = true;
     read.mockImplementation(async (filters, options) => {
-      if (filters[0]?.kinds?.includes(9) && !filters[0]["#p"] && first) {
+      if (
+        filters[0]?.kinds?.includes(9) &&
+        !filters[0]["#p"] &&
+        filters[0]["#h"]?.[0] === channel &&
+        first
+      ) {
         first = false;
         // Live traffic arrives while the page is on its way, newest first.
         emit({
@@ -12873,7 +12896,12 @@ it("starts catch-up again when its watch is edited while a page is being read", 
     });
     let first = true;
     read.mockImplementation(async (filters, options) => {
-      if (filters[0]?.kinds?.includes(9) && !filters[0]["#p"] && first) {
+      if (
+        filters[0]?.kinds?.includes(9) &&
+        !filters[0]["#p"] &&
+        filters[0]["#h"]?.[0] === channel &&
+        first
+      ) {
         first = false;
         await held;
       }
@@ -14100,6 +14128,161 @@ it("answers a mention catch-up reads from while it listened, not one from before
   } finally {
     vi.useRealTimers();
   }
+});
+
+const named = (
+  id: string,
+  channelId: string,
+  extra: Partial<RelayEvent> = {},
+) =>
+  event(id, {
+    content: id,
+    ...extra,
+    tags: [["h", channelId], ["p", bot], ...(extra.tags ?? [])],
+  });
+
+it("starts a mention in another channel while one conversation is busy", async () => {
+  const { run, emit } = await setup({
+    identities: [echo],
+    sessionControls: { state: () => "idle", run: async () => {} },
+  });
+  const pending = new Map<string, () => void>();
+  run.mockImplementation(
+    ({ trigger }) =>
+      new Promise<void>((resolve) => {
+        if (trigger.type === "mention")
+          pending.set(
+            trigger.event.tags.find(([key]) => key === "h")?.[1] ?? "",
+            resolve,
+          );
+      }),
+  );
+  emit({ events: [named("trading", channel)] });
+  await vi.waitFor(() => expect(pending.has(channel)).toBe(true));
+  expect(run).toHaveBeenCalledTimes(1);
+  emit({ events: [named("infra", lobby)] });
+  await vi.waitFor(() => expect(pending.has(lobby)).toBe(true));
+  expect(run).toHaveBeenCalledTimes(2);
+  pending.get(channel)?.();
+  pending.get(lobby)?.();
+});
+
+it("does not drop a cross-channel mention from catch-up heard while another session is busy", async () => {
+  vi.useFakeTimers({ now: 1_000_000_000 });
+  try {
+    const blocked = new Promise<void>(() => {});
+    const { run, history, emit, storage } = await setup({
+      identities: [echo],
+      timeoutMs: 30 * 60_000,
+      answer: async ({ trigger }) => {
+        if (
+          trigger.type === "mention" &&
+          trigger.event.tags.some(
+            ([key, value]) => key === "h" && value === channel,
+          )
+        )
+          await blocked;
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    emit({ events: [named("trading", channel, { created_at: nowSeconds() })] });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    const late = nowSeconds() + 30;
+    history.push(
+      eventDto(message(author, lobby, "infra mention", late, [["p", bot]])),
+    );
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    await vi.waitFor(() => expect(heard(run)).toContain("infra mention"));
+    const progress = readCheckpoints(storage)[streamKey(bot, MENTIONS)];
+    expect(progress?.through ?? 0).toBeLessThan(late);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("queues a mention past the concurrency cap instead of dropping it", async () => {
+  vi.useFakeTimers({ now: 1_000_000_000 });
+  try {
+    const waiting: (() => void)[] = [];
+    const { run, history, emit, storage } = await setup({
+      identities: [echo],
+      timeoutMs: 30 * 60_000,
+    });
+    run.mockImplementation(
+      () => new Promise<void>((resolve) => waiting.push(resolve)),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    emit({
+      events: Array.from({ length: 33 }, (_, index) =>
+        named(`queued${index}`, channel, { created_at: nowSeconds() }),
+      ),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(1);
+    const lateAt = nowSeconds() + 5;
+    history.push(
+      eventDto(message(author, channel, "overflow", lateAt, [["p", bot]])),
+    );
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(heard(run)).not.toContain("overflow");
+    const progress = readCheckpoints(storage)[streamKey(bot, MENTIONS)];
+    expect(progress?.through ?? 0).toBeLessThan(lateAt);
+    run.mockImplementation(async () => {});
+    for (const finish of waiting.splice(0)) finish();
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    await vi.waitFor(() => expect(heard(run)).toContain("overflow"));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("wakes on a catch-up DM with no p tag, including under channel scope", async () => {
+  vi.useFakeTimers({ now: 1_000_000_000 });
+  try {
+    const { run, history, unrouted } = await setup({
+      identities: [echo],
+      sessionControls: { state: () => "idle", run: async () => {} },
+    });
+    unrouted.add(dm);
+    await vi.advanceTimersByTimeAsync(0);
+    history.push(eventDto(message(author, dm, "dm wake", nowSeconds() + 10)));
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    await vi.waitFor(() => expect(heard(run)).toEqual(["dm wake"]));
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      trigger: { type: "mention" },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("injects a later mention in the same thread after the busy turn hands over", async () => {
+  const root = "e".repeat(64);
+  const { run, emit } = await setup({ identities: [echo] });
+  const pending = new Map<string, () => void>();
+  run.mockImplementation(
+    ({ trigger }) =>
+      new Promise<void>((resolve) => {
+        if (trigger.type === "mention")
+          pending.set(trigger.event.content, resolve);
+      }),
+  );
+  const inThread = (id: string) =>
+    named(id, channel, {
+      tags: [
+        ["e", root, "", "root"],
+        ["e", root, "", "reply"],
+      ],
+    });
+  emit({ events: [inThread("first")] });
+  await vi.waitFor(() => expect(pending.has("first")).toBe(true));
+  emit({ events: [inThread("second")] });
+  await settle();
+  expect(pending.has("second")).toBe(false);
+  expect(run).toHaveBeenCalledTimes(1);
+  pending.get("first")?.();
+  await vi.waitFor(() => expect(pending.has("second")).toBe(true));
+  pending.get("second")?.();
 });
 
 it("finds mentions the live subscription lost while it stayed connected", async () => {
