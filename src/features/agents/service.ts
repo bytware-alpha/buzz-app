@@ -1307,7 +1307,8 @@ export type AgentType<Config = unknown> = {
   /** Offers immediate controls for the agent's session scope: under `channel`
    * a channel's top-level message joins the channel's one session, and under
    * `thread` it starts a thread of its own, with no session to act on. A DM or
-   * Solo chat is one session either way. */
+   * Solo chat is one session either way, and a DM wakes the agent like a
+   * mention even under `channel` scope. */
   sessionControls?: {
     scope(agent: Agent<Config>): "thread" | "channel" | "community";
     state(agent: Agent<Config>, place: SessionPlace): SessionState;
@@ -3126,7 +3127,15 @@ export class AgentsService extends Service implements Agents {
           await channels?.resolve?.(unknown, { signal, viewerLookup: false });
       },
       dm: (agent, event) => this.dm(agent, event),
+      directChannels: (agent) => {
+        const list =
+          this.bindingOf(agent)?.session.channels.list().channels ?? [];
+        return list.flatMap((row) =>
+          this.dm(agent, { tags: [["h", row.id]] }) ? [row.id] : [],
+        );
+      },
       unattended: (agent, event, live) => {
+        if (this.dm(agent, event)) return true;
         const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
         const session = this.bindingOf(agent)?.session;
         const inbox = this.inbox(agent.key);
